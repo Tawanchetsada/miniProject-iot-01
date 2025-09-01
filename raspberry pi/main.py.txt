@@ -1,0 +1,151 @@
+import serial, json, time
+import smbus2
+import RPi.GPIO as GPIO
+import requests
+from datetime import datetime
+import zoneinfo
+
+ser = serial.Serial('/dev/ttyACM0', 115200, timeout=2)
+
+def ask_esp32(command):
+    ser.write((command + "\n").encode("utf-8"))
+    time.sleep(1)
+    line = ser.readline().decode("utf-8", errors="ignore").strip()
+    try:
+        return json.loads(line)
+    except:
+        return {}
+
+def send_led_command(color):
+    if color == "green":
+        ser.write(b"LED GREEN\n")
+    elif color == "yellow":
+        ser.write(b"LED YELLOW\n")
+    elif color == "red":
+        ser.write(b"LED RED\n")
+    else:
+        ser.write(b"LED OFF\n")
+
+DEVICE = 0x23
+bus = smbus2.SMBus(1)
+
+def read_lux():
+    try:
+        data = bus.read_i2c_block_data(DEVICE, 0x10, 2)
+        return (data[0] << 8 | data[1]) / 1.2
+    except:
+        return None
+
+PIR_PIN = 23
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(PIR_PIN, GPIO.IN)
+
+API_TOKEN = "d0973e6faaaa5db690633dc71c7dd8353a0ccb28"
+API_URL = f"https://api.waqi.info/feed/bangkok/?token={API_TOKEN}"
+
+def get_pm25():
+    try:
+        resp = requests.get(API_URL, timeout=5).json()
+        if resp.get("status") == "ok":
+            return resp["data"]["iaqi"]["pm25"]["v"]
+    except:
+        pass
+    return None
+
+LIVE_URL = "https://air-quality-backend-ioeevqmaiq-as.a.run.app/api/v2/ingest-live"
+BULK_URL = "https://air-quality-backend-ioeevqmaiq-as.a.run.app/api/v2/readings/bulk"
+
+bangkok_tz = zoneinfo.ZoneInfo("Asia/Bangkok")
+
+print("Start: live every 5s, bulk every 15min, wait until no null values...")
+
+try:
+    while True:
+        now = datetime.now(bangkok_tz)
+
+        if now.minute % 15 == 0:
+            while True:
+                esp_data = ask_esp32("All")
+                temp = esp_data.get("temp")
+                gas = esp_data.get("gas")
+                humidity = esp_data.get("humidity")
+                lux = read_lux()
+                motion = GPIO.input(PIR_PIN)
+                pm25 = get_pm25()
+
+                if temp is not None and gas is not None and humidity is not None and \
+                   lux is not None and pm25 is not None:
+                    break
+                else:
+                    print("Waiting for all bulk sensor data...")
+                    time.sleep(1)
+
+            record = {
+                "timestamp": now.isoformat(),
+                "temp_c": temp,
+                "humidity": humidity,
+                "gas_total": gas,
+                "pm25_ugm3": pm25,
+                "light_lux": lux,
+                "motion": bool(motion)
+            }
+
+            payload = {"records": [record]}
+            print("Bulk payload:", payload)
+
+            try:
+                r = requests.post(BULK_URL, json=payload, timeout=10)
+                print("Bulk response:", r.json())
+            except Exception as e:
+                print("Error sending bulk:", e)
+
+            time.sleep(60)
+            continue
+
+        while True:
+            esp_data = ask_esp32("All")
+            temp = esp_data.get("temp")
+            gas = esp_data.get("gas")
+            humidity = esp_data.get("humidity")
+            lux = read_lux()
+            motion = GPIO.input(PIR_PIN)
+            pm25 = get_pm25()
+
+            if temp is not None and gas is not None and humidity is not None and \
+               lux is not None and pm25 is not None:
+                break
+            else:
+                print("Waiting for all live sensor data...")
+                time.sleep(1)
+
+        payload = {
+            "temp_c": temp,
+            "humidity": humidity,
+            "gas_total": gas,
+            "pm25_ugm3": pm25,
+            "light_lux": lux,
+            "motion": bool(motion),
+            "timestamp": datetime.now(bangkok_tz).isoformat()
+        }
+
+        print("Live payload:", payload)
+
+        try:
+            r = requests.post(LIVE_URL, json=payload, timeout=5)
+            resp = r.json()
+            print("Live response:", resp)
+
+            led_color = resp.get("led_color")
+            if led_color:
+                send_led_command(led_color)
+                print("LED set to:", led_color)
+
+        except Exception as e:
+            print("Error sending live:", e)
+
+        time.sleep(5)
+
+except KeyboardInterrupt:
+    print("Exiting program")
+    GPIO.cleanup()
+    bus.close()
